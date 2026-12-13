@@ -1,6 +1,5 @@
 const http = require("node:http");
-const { initializeApp } = require("firebase-admin/app");
-const { getAuth } = require("firebase-admin/auth");
+const crypto = require("node:crypto");
 
 const port = Number(process.env.PORT || 8080);
 const geminiApiKey = process.env.GEMINI_API_KEY;
@@ -17,6 +16,9 @@ const rateLimitWindowMs = Number(process.env.RATE_LIMIT_WINDOW_MS || 600000);
 const requestLimitBytes = 64 * 1024;
 const promptLimitChars = 4000;
 const requestTimeoutMs = 55000;
+const firebaseCertUrl =
+  "https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com";
+let firebaseCertCache = null;
 
 if (!geminiApiKey) {
   throw new Error("GEMINI_API_KEY is required");
@@ -37,8 +39,6 @@ if (!Number.isInteger(rateLimitWindowMs) || rateLimitWindowMs < 1000) {
   throw new Error("RATE_LIMIT_WINDOW_MS must be at least 1000");
 }
 
-initializeApp({ projectId: firebaseProjectId });
-const auth = getAuth();
 const requestCounts = new Map();
 
 function jsonResponse(response, status, payload, origin) {
@@ -108,6 +108,68 @@ function cleanRateLimits() {
   for (const [uid, entry] of requestCounts) {
     if (now >= entry.resetAt) requestCounts.delete(uid);
   }
+}
+
+function decodeBase64Url(value) {
+  return Buffer.from(value.replace(/-/g, "+").replace(/_/g, "/"), "base64");
+}
+
+async function getFirebaseCertificates() {
+  const now = Date.now();
+  if (firebaseCertCache && now < firebaseCertCache.expiresAt) {
+    return firebaseCertCache.certificates;
+  }
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10000);
+  try {
+    const response = await fetch(firebaseCertUrl, { signal: controller.signal });
+    if (!response.ok) throw new Error("Firebase certificate request failed");
+    const certificates = await response.json();
+    const cacheControl = response.headers.get("cache-control") || "";
+    const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+    const maxAgeSeconds = maxAgeMatch ? Number(maxAgeMatch[1]) : 3600;
+    firebaseCertCache = {
+      certificates,
+      expiresAt: now + Math.max(60, maxAgeSeconds) * 1000,
+    };
+    return certificates;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function verifyFirebaseIdToken(token) {
+  const segments = token.split(".");
+  if (segments.length !== 3) throw new Error("Invalid token format");
+  const header = JSON.parse(decodeBase64Url(segments[0]).toString("utf8"));
+  const payload = JSON.parse(decodeBase64Url(segments[1]).toString("utf8"));
+  if (header.alg !== "RS256" || typeof header.kid !== "string") {
+    throw new Error("Unsupported token signature");
+  }
+  const certificates = await getFirebaseCertificates();
+  const certificate = certificates[header.kid];
+  if (!certificate) throw new Error("Unknown token signing key");
+
+  const signature = decodeBase64Url(segments[2]);
+  const signedData = Buffer.from(`${segments[0]}.${segments[1]}`);
+  if (!crypto.verify("RSA-SHA256", signedData, certificate, signature)) {
+    throw new Error("Invalid token signature");
+  }
+
+  const now = Math.floor(Date.now() / 1000);
+  if (
+    payload.aud !== firebaseProjectId ||
+    payload.iss !== `https://securetoken.google.com/${firebaseProjectId}` ||
+    typeof payload.sub !== "string" ||
+    payload.sub.length === 0 ||
+    typeof payload.exp !== "number" ||
+    payload.exp <= now ||
+    typeof payload.iat !== "number" ||
+    payload.iat > now
+  ) {
+    throw new Error("Invalid token claims");
+  }
+  return { ...payload, uid: payload.sub };
 }
 
 function extractText(payload) {
@@ -203,7 +265,7 @@ const server = http.createServer(async (request, response) => {
 
     let decodedToken;
     try {
-      decodedToken = await auth.verifyIdToken(token, true);
+      decodedToken = await verifyFirebaseIdToken(token);
     } catch {
       jsonResponse(response, 401, { code: "unauthenticated", error: "Invalid authentication token" }, allowedOrigin);
       return;
