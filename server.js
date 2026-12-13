@@ -14,7 +14,7 @@ const allowedOrigins = new Set(
 const maxRequestsPerWindow = Number(process.env.MAX_REQUESTS_PER_WINDOW || 30);
 const rateLimitWindowMs = Number(process.env.RATE_LIMIT_WINDOW_MS || 600000);
 const requestLimitBytes = 64 * 1024;
-const promptLimitChars = 4000;
+const promptLimitChars = 30000;
 const requestTimeoutMs = 55000;
 const firebaseCertUrl =
   "https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com";
