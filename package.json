@@ -11,7 +11,5 @@
     "start": "node server.js",
     "check": "node --check server.js"
   },
-  "dependencies": {
-    "firebase-admin": "^14.6.0"
-  }
+  "dependencies": {}
 }
