@@ -182,39 +182,47 @@ async function callGemini(prompt) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), requestTimeoutMs);
   try {
-    const response = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-goog-api-key": geminiApiKey,
-        },
-        body: JSON.stringify({
-          contents: [{ role: "user", parts: [{ text: prompt }] }],
-          generationConfig: {
-            temperature: 0.2,
-            maxOutputTokens: 4096,
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const response = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": geminiApiKey,
           },
-        }),
-        signal: controller.signal,
+          body: JSON.stringify({
+            contents: [{ role: "user", parts: [{ text: prompt }] }],
+            generationConfig: {
+              temperature: 0.2,
+              maxOutputTokens: 4096,
+            },
+          }),
+          signal: controller.signal,
+        }
+      );
+
+      const payload = await response.json().catch(() => null);
+      if (!response.ok) {
+        const providerStatus = payload?.error?.status;
+        const error = new Error("Gemini request failed");
+        error.providerStatus = providerStatus;
+        error.status = response.status;
+        const retryable = response.status === 429 || response.status >= 500;
+        if (retryable && attempt < 2) {
+          await new Promise((resolve) => setTimeout(resolve, 3000 * (attempt + 1)));
+          continue;
+        }
+        throw error;
       }
-    );
 
-    const payload = await response.json().catch(() => null);
-    if (!response.ok) {
-      const providerStatus = payload?.error?.status;
-      const error = new Error("Gemini request failed");
-      error.providerStatus = providerStatus;
-      error.status = response.status;
-      throw error;
+      const text = extractText(payload);
+      if (!text.trim()) {
+        throw new Error("Gemini returned an empty response");
+      }
+      return text;
     }
-
-    const text = extractText(payload);
-    if (!text.trim()) {
-      throw new Error("Gemini returned an empty response");
-    }
-    return text;
+    throw new Error("Gemini request retries exhausted");
   } finally {
     clearTimeout(timeout);
   }
